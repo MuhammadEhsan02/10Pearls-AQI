@@ -2,23 +2,27 @@ name: Daily Model Retrain & Predict
 
 on:
   schedule:
-    - cron: '0 0 * * *'  # Runs every day at midnight
+    - cron: '47 0 * * *'  # UTC, after the hourly update
   workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency: daily-retrain
+
 jobs:
   retrain-model:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v4
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
+          cache: pip
 
       - name: Install dependencies
         run: |
@@ -30,10 +34,17 @@ jobs:
           MONGO_URI: ${{ secrets.MONGO_URI }}
         run: python src/modeling.py
 
+      - name: Verify saved model and dashboard
+        run: python -m pytest -q
+
       - name: Commit and push updated model
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add models/model.pkl models/features.pkl
-          git commit -m "Automated model update [skip ci]" || echo "No changes to commit"
+          git add models/model.pkl models/features.pkl models/metrics.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Automated model update [skip ci]"
           git push

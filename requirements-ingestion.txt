@@ -1,0 +1,9 @@
+pandas>=2.0.0,<3.0.0
+numpy>=1.24.0,<2.0.0
+requests
+pymongo>=4.6,<5
+dnspython
+python-dotenv
+openmeteo-requests
+requests-cache
+retry_requests

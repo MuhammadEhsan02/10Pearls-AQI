@@ -4,7 +4,7 @@ from pymongo import MongoClient
 from pymongo.errors import ConnectionFailure, ConfigurationError
 from dotenv import load_dotenv
 import pandas as pd
-import streamlit as st
+
 
 load_dotenv()
 
@@ -22,16 +22,16 @@ class AQIDatabase:
             
         self._connect()
 
-    def _connect(self, retries=3, delay=2):
+    def _connect(self, retries=2, delay=1):
         """Establishes connection with retry logic."""
         for attempt in range(retries):
             try:
                 # Add connection timeout options
                 self.client = MongoClient(
                     self.uri, 
-                    serverSelectionTimeoutMS=30000,
-                    connectTimeoutMS=30000,
-                    socketTimeoutMS=30000
+                    serverSelectionTimeoutMS=5000,
+                    connectTimeoutMS=5000,
+                    socketTimeoutMS=5000
                 )
                 self.db = self.client[self.db_name]
                 self.collection = self.db[self.collection_name]
@@ -79,19 +79,7 @@ class AQIDatabase:
         """
         Fetches all data from MongoDB and returns as DataFrame.
         """
-        try:
-            if self.collection is None:
-                 self._connect()
-                 
-            cursor = self.collection.find().sort("date", 1)
-            df = pd.DataFrame(list(cursor))
-            if not df.empty and '_id' in df.columns:
-                df = df.drop(columns=['_id'])
-            return df
-        except Exception as e:
-            print(f"Error fetching data: {e}")
-            # Return empty DF on failure to allow UI to render empty state
-            return pd.DataFrame()
-
-if __name__ == "__main__":
-    db = AQIDatabase()
+        if self.collection is None:
+            self._connect()
+        cursor = self.collection.find({}, {"_id": 0}).sort("date", 1)
+        return pd.DataFrame(list(cursor))

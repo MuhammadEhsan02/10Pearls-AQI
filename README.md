@@ -65,15 +65,11 @@ karachi-aqi-intelligence/
 
 ## Model Performance
 
-The system evaluates models dynamically during every training cycle. Below are the performance metrics from the latest deployment:
+Each daily run selects the lowest validation RMSE on the last 20% of historical rows. The dashboard reads scores from `models/metrics.json` alongside the model. Older models may have no recorded scores.
 
-| Model Type | RMSE (Error) | R² Score | Status |
-| --- | --- | --- | --- |
-| **Linear Regression** | **3.10** | **0.96** | **Active** |
-| XGBoost | 3.56 | 0.95 | Candidate |
-| Random Forest | 3.78 | 0.95 | Candidate |
+Run `python -m pytest -q` with Python 3.12 to check ingestion failures, training, inference and the dashboard without production credentials. GitHub Actions also tests MongoDB reads and writes against a temporary service on pushes and pull requests.
 
-*Note: Lower RMSE indicates higher prediction accuracy. The system automatically switches the active model if a candidate outperforms the current production model.*
+Scheduled jobs need a repository secret named `MONGO_URI` and network access to MongoDB. The dashboard needs the same connection in Streamlit secrets. Both use `aqi_db` by default. Hourly ingestion is scheduled at minute 17 and daily training at 00:47 UTC. GitHub may delay schedules. The daily job requires permission to push model artifacts to the branch. Run ingestion before training on a new database.
 
 ---
 
@@ -89,7 +85,7 @@ cd 10Pearls-AQI
 
 ### 2. Install Dependencies
 
-It is recommended to use a virtual environment.
+Use a Python 3.12 virtual environment.
 
 ```bash
 pip install -r requirements.txt

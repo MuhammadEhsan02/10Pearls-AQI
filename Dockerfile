@@ -1,18 +1,21 @@
 # Use a lightweight Python image
-FROM python:3.9-slim
+FROM python:3.12-slim
 
 # Set working directory inside container
 WORKDIR /app
 
-# Install system dependencies (basic build tools)
-RUN apt-get update && apt-get install -y build-essential && rm -rf /var/lib/apt/lists/*
+# Install system dependencies (OpenMP for XGBoost)
+RUN apt-get update && apt-get install -y libgomp1 && rm -rf /var/lib/apt/lists/*
 
 # Copy requirements and install
-COPY requirements.txt .
+COPY requirements*.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy the rest of the application
-COPY . .
+COPY app app
+COPY src src
+COPY models models
+COPY .streamlit .streamlit
 
 # Expose the port Streamlit runs on
 EXPOSE 8501

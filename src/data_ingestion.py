@@ -54,18 +54,18 @@ def fetch_historical_data():
     for i, col in enumerate(["pm10", "pm2_5", "carbon_monoxide", "nitrogen_dioxide", "sulphur_dioxide", "ozone", "us_aqi"]):
         hourly_data[col] = hourly.Variables(i).ValuesAsNumpy()
 
-    return pd.DataFrame(data = hourly_data)
+    return pd.DataFrame(data=hourly_data)
+
+
+def update_data():
+    df = fetch_historical_data()
+    now = pd.Timestamp.now(tz="UTC")
+    history = df.loc[df["date"] <= now].dropna(subset=["us_aqi", "pm10", "pm2_5"])
+    if history.empty or now - history["date"].max() > pd.Timedelta(hours=2):
+        raise ValueError("Open-Meteo returned no recent usable AQI records")
+    db = AQIDatabase()
+    db.insert_data(df)
+    print(f"Stored {len(df)} hourly records. Latest usable hour: {history['date'].max()}")
 
 if __name__ == "__main__":
-    try:
-        print("Starting data ingestion...")
-        df = fetch_historical_data()
-        print(f"✅ Fetched {len(df)} records (History + Forecast).")
-        
-        if not df.empty:
-            db = AQIDatabase()
-            db.insert_data(df)
-            print("✅ Data ingested into MongoDB.")
-    except Exception as e:
-        print(f"❌ Error: {e}")
-        
+    update_data()

@@ -1,13 +1,13 @@
 import sys
 import os
-import time
+import json
 import pickle
 import pandas as pd
 import numpy as np
 import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
-from datetime import datetime, timedelta
+from datetime import datetime
 import pytz
 
 # -----------------------------
@@ -17,7 +17,7 @@ st.set_page_config(
     page_title="Karachi AQI Intelligence",
     page_icon="🌆",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="auto",
 )
 
 # Get the path to the project root
@@ -61,6 +61,12 @@ st.markdown("""
         box-shadow: 0 16px 52px rgba(0,0,0,0.55);
         margin-bottom: 20px;
     }
+    @media (max-width: 640px) {
+        .hero > div { flex-wrap: wrap; gap: 12px; }
+        .hero { padding: 16px; }
+    }
+    [data-testid="stMetric"], [data-testid="stMetric"] * { color: #f1f5f9; }
+    [data-testid="stMetricValue"] { font-size: 1.6rem; }
     .hero h1 { margin: 0; font-size: 2.2rem; color: #fff; font-weight: 700; }
     .hero p { margin: 5px 0 0 0; opacity: 0.9; font-size: 1.1rem; }
     .card {
@@ -109,27 +115,29 @@ def load_model_resources(m_hash):
         elif model_name == 'LinearRegression': model_name = "Linear Regression"
             
         return model, features, model_name
-    except:
+    except Exception:
         return None, None, "Unknown"
 
 @st.cache_data(ttl=300)
 def load_data_from_mongo():
+    db = AQIDatabase()
     try:
-        db = AQIDatabase()
-        if db.client:
-           return db.fetch_data()
-        return pd.DataFrame()
-    except Exception as e:
-        return pd.DataFrame()
+        return db.fetch_data()
+    finally:
+        db.client.close()
 
-# -----------------------------
-# 4. LOAD DATA & LOGIC
-# -----------------------------
-df_all = load_data_from_mongo()
+
+try:
+    df_all = load_data_from_mongo()
+except Exception:
+    st.error("Cannot load Karachi AQI. Check MONGO_URI and MongoDB access, then retry.")
+    if st.button("Retry"):
+        st.rerun()
+    st.stop()
 
 try:
     m_hash = os.path.getmtime(MODEL_PATH) + os.path.getmtime(FEATURES_PATH)
-except:
+except OSError:
     m_hash = 0
 model, features, active_model_name = load_model_resources(m_hash)
 
@@ -139,14 +147,14 @@ with st.sidebar:
     if not df_all.empty:
         st.success("MongoDB Connected", icon="✅")
     else:
-        st.error("Database Error", icon="❌")
+        st.warning("No hourly records")
         
     if model:
         st.success(f"Model Active ({active_model_name})")
     
     st.markdown("---")
     st.markdown("## Actions")
-    if st.button("Refresh Data", use_container_width=True):
+    if st.button("Refresh Data", width="stretch"):
         st.cache_data.clear()
         st.rerun()
         
@@ -163,42 +171,47 @@ with st.sidebar:
     """, unsafe_allow_html=True)
 
 if df_all.empty:
-    st.warning("Waiting for data... check database connection.")
+    st.warning("Run the hourly data update to populate MongoDB.")
     st.stop()
 
-# --- TIMEZONE FIX ---
-# 1. Convert Data to Karachi Time
-if df_all['date'].dt.tz is None:
-    df_all['date'] = df_all['date'].dt.tz_localize('UTC')
-df_all['date'] = df_all['date'].dt.tz_convert('Asia/Karachi')
-df_all = df_all.sort_values('date')
-
-# 2. Get Current Karachi Time
-now_karachi = datetime.now(pytz.timezone('Asia/Karachi'))
-
-# 3. Find "Current" Record
-# Strict logic: Data must be <= current time (No buffer)
-past_data = df_all[df_all['date'] <= now_karachi]
-
-if not past_data.empty:
-    current_rec = past_data.iloc[-1]
-else:
-    current_rec = df_all.iloc[0]
-
+if os.getenv("DB_NAME") == "aqi_synthetic":
+    st.warning("Simulated data for development only.")
+required = ["date", "us_aqi", "pm2_5", "pm10"]
+if not set(required).issubset(df_all):
+    st.error("Hourly data is missing required fields. Run the hourly data update.")
+    st.stop()
+df_all["date"] = pd.to_datetime(df_all["date"], utc=True, errors="coerce").dt.tz_convert("Asia/Karachi")
+for col in required[1:]:
+    df_all[col] = pd.to_numeric(df_all[col], errors="coerce").replace([np.inf, -np.inf], np.nan)
+now_karachi = datetime.now(pytz.timezone("Asia/Karachi"))
+past_data = df_all[df_all["date"] <= now_karachi].sort_values("date").dropna(subset=required)
+if past_data.empty:
+    st.warning("No usable AQI history yet. Run the hourly data update.")
+    st.stop()
+current_rec = past_data.iloc[-1]
+if now_karachi - current_rec["date"] > pd.Timedelta(hours=2):
+    st.warning("Data is stale. The forecast starts at the last available reading.")
 current_aqi = int(current_rec.get('us_aqi', 0))
 cat_label, cat_color, cat_advice = get_aqi_details(current_aqi)
 
 # Generate Forecast
 forecast_df = pd.DataFrame()
-if model and features:
+if not model or not features:
+    st.error("Forecast model unavailable. Check the daily retraining workflow.")
+elif len(past_data) < 25:
+    st.warning("Forecast requires at least 25 hourly records.")
+else:
     # Use the PAST data for prediction input
     recent_data = past_data.tail(100).copy()
     try:
         forecast_df = predict_next_72_hours(model, features, recent_data)
+        if len(forecast_df) != 72 or not forecast_df["predicted_aqi"].between(0, 500).all():
+            raise ValueError("Invalid forecast")
         forecast_df['display_date'] = forecast_df['date'].dt.strftime('%A, %d %b')
         forecast_df['date_only'] = forecast_df['date'].dt.date
-    except:
-        pass
+    except Exception:
+        forecast_df = pd.DataFrame()
+        st.error("Forecast failed. Check model compatibility and hourly data.")
 
 # -----------------------------
 # 5. DASHBOARD UI
@@ -211,7 +224,7 @@ st.markdown(f"""
             <p>Real-time Monitoring & 72-Hour Forecast</p>
         </div>
         <div style="text-align:right;">
-            <span class="pill" style="background:rgba(0,0,0,0.2);">Last Updated: {current_rec['date'].strftime('%H:%M')}</span>
+            <span class="pill" style="background:rgba(0,0,0,0.2);">Reading: {current_rec['date'].strftime('%d %b %Y %H:%M PKT')}</span>
         </div>
     </div>
 </div>
@@ -222,7 +235,7 @@ c1, c2, c3 = st.columns([1.5, 1, 2.5])
 with c1:
     st.markdown(f"""
     <div class="card" style="border-left: 4px solid {cat_color};">
-        <div class="card-title">Current Status</div>
+        <div class="card-title">Latest AQI</div>
         <div class="card-value">{current_aqi} <span style="font-size:1rem; font-weight:400; color:{cat_color};">AQI</span></div>
         <div class="card-sub">
             <span class="pill" style="background:{cat_color}20; color:{cat_color}; border-color:{cat_color}40;">{cat_label}</span>
@@ -235,7 +248,7 @@ with c2:
     val_pm25 = int(current_rec.get('pm2_5', 0))
     st.markdown(f"""
     <div class="card">
-        <div class="card-title">Dominant Pollutant</div>
+        <div class="card-title">Fine particles</div>
         <div class="card-value">{val_pm25}</div>
         <div class="card-sub">µg/m³ (PM2.5)</div>
         <div style="margin-top:15px; height:4px; background:rgba(255,255,255,0.1); border-radius:2px;">
@@ -245,37 +258,16 @@ with c2:
     """, unsafe_allow_html=True)
 
 with c3:
-    # DYNAMIC LEADERBOARD
-    rmse_vals = {'Linear Regression': 3.10, 'XGBoost': 3.56, 'Random Forest': 3.78}
-    active_rmse = rmse_vals.get(active_model_name, 3.10)
-    
-    html_content = f"""
-<div class="card">
-<div class="card-title">🏆 Model Performance Leaderboard</div>
-<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-<span><b>{active_model_name}</b> (Active)</span>
-<span style="color:#22c55e; font-weight:bold;">RMSE: {active_rmse}</span>
-</div>
-<div style="width:100%; height:6px; background:rgba(255,255,255,0.1); border-radius:3px; margin-bottom:12px;">
-<div style="width:95%; height:100%; background:#22c55e; border-radius:3px;"></div>
-</div>
-<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-<span style="opacity:0.7;">{'XGBoost' if active_model_name != 'XGBoost' else 'Linear Regression'}</span>
-<span style="opacity:0.7;">RMSE: 3.56</span>
-</div>
-<div style="width:100%; height:6px; background:rgba(255,255,255,0.1); border-radius:3px; margin-bottom:12px;">
-<div style="width:85%; height:100%; background:#f59e0b; border-radius:3px;"></div>
-</div>
-<div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-<span style="opacity:0.7;">{'Random Forest' if active_model_name != 'Random Forest' else 'Linear Regression'}</span>
-<span style="opacity:0.7;">RMSE: 3.78</span>
-</div>
-<div style="width:100%; height:6px; background:rgba(255,255,255,0.1); border-radius:3px;">
-<div style="width:75%; height:100%; background:#ef4444; border-radius:3px;"></div>
-</div>
-</div>
-"""
-    st.markdown(html_content, unsafe_allow_html=True)
+    try:
+        with open(os.path.join(project_root, "models", "metrics.json")) as f:
+            metrics = json.load(f)
+        scores = metrics["rmse"] if metrics["model"] == active_model_name else {}
+    except (OSError, ValueError, KeyError):
+        scores = {}
+    st.markdown("**Forecast model**")
+    st.metric(active_model_name, f"RMSE {scores[active_model_name]:.2f}" if active_model_name in scores else "Score unavailable")
+    if scores:
+        st.caption(f"Trained {metrics['trained_at'][:10]} UTC")
 
 st.markdown("<br>", unsafe_allow_html=True)
 
@@ -286,6 +278,8 @@ tab_forecast, tab_compare, tab_data = st.tabs(["Forecast & Trend", "Model Compar
 
 # --- TAB 1: FORECAST ---
 with tab_forecast:
+    if forecast_df.empty:
+        st.info("No forecast available.")
     if not forecast_df.empty:
         st.markdown("### 3-Day Outlook (Tomorrow Onwards)")
         
@@ -355,64 +349,24 @@ with tab_forecast:
             hovermode="x unified",
             yaxis=dict(range=y_range)
         )
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
 
 # --- TAB 2: MODEL COMPARISON ---
 with tab_compare:
-    st.markdown("### Multi-Model Analysis")
-    c1, c2 = st.columns([2, 1])
-    
-    with c1:
-        st.markdown("""
-        <div class="card">
-            <div class="card-title">Accuracy Comparison (RMSE)</div>
-            <div class="card-sub">Lower is better.</div>
-        </div>
-        """, unsafe_allow_html=True)
-        
-        model_data = pd.DataFrame({
-            'Model': ['Linear Regression', 'XGBoost', 'Random Forest'],
-            'RMSE': [3.10, 3.56, 3.78]
-        })
-        
-        fig_comp = px.bar(
-            model_data, x='RMSE', y='Model', orientation='h',
-            text='RMSE', color='RMSE',
-            color_continuous_scale=['#22c55e', '#f59e0b', '#ef4444']
-        )
-        fig_comp.update_traces(
-            texttemplate='%{text:.2f}', 
-            textposition='outside',
-            textfont_size=14,
-            textfont_color='white',
-            width=0.35  # Controls the width of bars (reduced to remove big gaps)
-        )
-        # FIX: Added bargap and adjusted margin/height to look cleaner
-        fig_comp.update_layout(
-            paper_bgcolor='rgba(0,0,0,0)',
-            plot_bgcolor='rgba(0,0,0,0)',
-            font=dict(color='white'),
-            xaxis=dict(showgrid=False, visible=False), 
-            yaxis=dict(title=None),
-            margin=dict(l=0, r=50, t=20, b=0),
-            uniformtext_minsize=12, 
-            uniformtext_mode='hide',
-            bargap=0.1, # Reduces space between bars
-            height=250  # Compact height to fit the card better
-        )
-        st.plotly_chart(fig_comp, use_container_width=True)
-        
-    with c2:
-        st.markdown(f"""
-        <div class="card">
-            <div class="card-title">Why {active_model_name}?</div>
-            <p>In this specific cycle, the <b>{active_model_name}</b> model achieved the lowest error (RMSE {active_rmse}), likely because the recent air quality trend matches its strengths.</p>
-            <p>The system automatically selected it over others for the live forecast.</p>
-        </div>
-        """, unsafe_allow_html=True)
+    if scores:
+        st.markdown("### Validation error by model")
+        st.caption("Lower RMSE is better. Scores measure next-hour predictions on the most recent 20% of training history.")
+        model_data = pd.DataFrame(scores.items(), columns=["Model", "RMSE"]).sort_values("RMSE")
+        fig_comp = px.bar(model_data, x="RMSE", y="Model", orientation="h", text_auto=".2f")
+        fig_comp.update_yaxes(autorange="reversed")
+        st.plotly_chart(fig_comp, width="stretch")
+    else:
+        st.info("No validation scores saved for this model. Scores appear after successful retraining.")
 
 # --- TAB 3: DATA & EXPORT ---
 with tab_data:
+    if forecast_df.empty:
+        st.info("No forecast available for export.")
     st.markdown("### Data Export")
     col_d1, col_d2 = st.columns([3, 1])
     
@@ -422,7 +376,7 @@ with tab_data:
         export_df['Category'] = export_df['Forecast_AQI'].apply(lambda x: get_aqi_details(x)[0])
         
         with col_d1:
-            st.dataframe(export_df, use_container_width=True, height=350)
+            st.dataframe(export_df, width="stretch", height=350)
             
         with col_d2:
             st.markdown(f"""
@@ -438,6 +392,6 @@ with tab_data:
                 data=csv,
                 file_name="karachi_aqi_forecast.csv",
                 mime="text/csv",
-                use_container_width=True
+                width="stretch"
             )
             
