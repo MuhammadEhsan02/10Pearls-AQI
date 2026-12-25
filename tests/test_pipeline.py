@@ -101,3 +101,21 @@ def test_future_only_dashboard(history, monkeypatch):
     app = dashboard(monkeypatch, history)
     assert not app.exception and not app.dataframe
     assert any("No usable" in w.value for w in app.warning)
+
+
+def test_stale_dashboard_uses_recent_feed(history, monkeypatch):
+    stale = history.copy()
+    stale["date"] -= pd.Timedelta(days=200)
+    monkeypatch.setattr(data_ingestion, "fetch_historical_data", lambda days: history)
+    app = dashboard(monkeypatch, stale)
+    assert not app.exception and not app.error
+    assert any("Open-Meteo directly" in item.value for item in app.info)
+    assert app.dataframe[0].value.Timestamp.iloc[0] == history.date.iloc[-1] + pd.Timedelta(hours=1)
+
+
+def test_stale_dashboard_pauses_without_fresh_data(history, monkeypatch):
+    history["date"] -= pd.Timedelta(days=200)
+    monkeypatch.setattr(data_ingestion, "fetch_historical_data", lambda days: history)
+    app = dashboard(monkeypatch, history)
+    assert not app.exception and not app.dataframe
+    assert any("Forecast paused" in item.value for item in app.error)

@@ -8,64 +8,68 @@ if project_root not in sys.path:
     sys.path.append(project_root)
 # ----------------
 
-import openmeteo_requests
-import requests_cache
 import pandas as pd
-from retry_requests import retry
-from datetime import datetime, timedelta
+import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 from src.database import AQIDatabase
 
-def fetch_historical_data():
-    cache_session = requests_cache.CachedSession('.cache', expire_after = 3600)
-    retry_session = retry(cache_session, retries = 5, backoff_factor = 0.2)
-    openmeteo = openmeteo_requests.Client(session = retry_session)
 
-    latitude = 24.8607
-    longitude = 67.0011
-    
-    # FIX: Changed from 7 days to 4 days to satisfy API limits
-    # The API limit is usually 5-6 days, so 4 is safe.
-    end_date = datetime.now().date() + timedelta(days=4)
-    start_date = datetime.now().date() - timedelta(days=6*30)
-
-    url = "https://air-quality-api.open-meteo.com/v1/air-quality"
+def fetch_historical_data(days=180):
     params = {
-        "latitude": latitude,
-        "longitude": longitude,
-        "start_date": start_date.strftime("%Y-%m-%d"),
-        "end_date": end_date.strftime("%Y-%m-%d"),
-        "hourly": ["pm10", "pm2_5", "carbon_monoxide", "nitrogen_dioxide", "sulphur_dioxide", "ozone", "us_aqi"]
+        "latitude": 24.8607,
+        "longitude": 67.0011,
+        "hourly": "pm10,pm2_5,carbon_monoxide,nitrogen_dioxide,sulphur_dioxide,ozone,us_aqi",
+        "past_days": days,
+        "forecast_days": 1,
+        "timezone": "UTC",
     }
-
-    print(f"Fetching data from {start_date} to {end_date}...")
-    responses = openmeteo.weather_api(url, params=params)
-    response = responses[0]
-
-    hourly = response.Hourly()
-    
-    # Extract data
-    hourly_data = {"date": pd.date_range(
-        start = pd.to_datetime(hourly.Time(), unit = "s", utc = True),
-        end = pd.to_datetime(hourly.TimeEnd(), unit = "s", utc = True),
-        freq = pd.Timedelta(seconds = hourly.Interval()),
-        inclusive = "left"
-    )}
-    
-    for i, col in enumerate(["pm10", "pm2_5", "carbon_monoxide", "nitrogen_dioxide", "sulphur_dioxide", "ozone", "us_aqi"]):
-        hourly_data[col] = hourly.Variables(i).ValuesAsNumpy()
-
-    return pd.DataFrame(data=hourly_data)
+    with requests.Session() as session:
+        retries = Retry(total=2, backoff_factor=1, status_forcelist=(502, 503, 504))
+        session.mount("https://", HTTPAdapter(max_retries=retries))
+        response = session.get("https://air-quality-api.open-meteo.com/v1/air-quality",
+                               params=params, timeout=(5, 20))
+        response.raise_for_status()
+        df = pd.DataFrame(response.json()["hourly"])
+    df["date"] = pd.to_datetime(df.pop("time"), utc=True)
+    return df
 
 
-def update_data():
-    df = fetch_historical_data()
+def recent_history(df):
     now = pd.Timestamp.now(tz="UTC")
     history = df.loc[df["date"] <= now].dropna(subset=["us_aqi", "pm10", "pm2_5"])
     if history.empty or now - history["date"].max() > pd.Timedelta(hours=2):
         raise ValueError("Open-Meteo returned no recent usable AQI records")
-    db = AQIDatabase()
-    db.insert_data(df)
-    print(f"Stored {len(df)} hourly records. Latest usable hour: {history['date'].max()}")
+    return history.sort_values("date")
+
+
+def update_data():
+    stage = "Open-Meteo download"
+    try:
+        df = fetch_historical_data()
+        stage = "AQI freshness check"
+        history = recent_history(df)
+        stage = "MongoDB connection"
+        db = AQIDatabase()
+        try:
+            stage = "MongoDB write"
+            db.insert_data(history.iloc[::-1].copy())
+            stage = "MongoDB read-back"
+            latest = history.iloc[-1]
+            row = db.collection.find_one({"date": latest["date"]})
+            if not row or row.get("us_aqi") != latest["us_aqi"]:
+                raise RuntimeError("Latest AQI record was not persisted")
+        finally:
+            db.client.close()
+    except Exception as exc:
+        if os.getenv("GITHUB_ACTIONS"):
+            code = getattr(exc, "code", None)
+            if isinstance(exc, requests.HTTPError):
+                code = exc.response.status_code
+            print(f"::error::{stage} failed ({type(exc).__name__}, code {code})")
+        raise
+    print(f"Verified {len(history)} hourly inputs. Latest hour: {latest['date']}")
+
 
 if __name__ == "__main__":
     update_data()

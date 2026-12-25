@@ -31,7 +31,7 @@ class AQIDatabase:
                     self.uri, 
                     serverSelectionTimeoutMS=5000,
                     connectTimeoutMS=5000,
-                    socketTimeoutMS=5000
+                    socketTimeoutMS=60000
                 )
                 self.db = self.client[self.db_name]
                 self.collection = self.db[self.collection_name]
@@ -68,7 +68,9 @@ class AQIDatabase:
             ]
             
             if operations:
-                self.collection.bulk_write(operations)
+                self.collection.create_index("date")
+                for start in range(0, len(operations), 250):
+                    self.collection.bulk_write(operations[start:start + 250])
                 print(f"Upserted/Updated {len(operations)} records.")
                 
         except Exception as e:

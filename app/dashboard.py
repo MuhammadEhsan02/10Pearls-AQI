@@ -28,6 +28,7 @@ if project_root not in sys.path:
     sys.path.append(project_root)
 
 from src.database import AQIDatabase
+from src.data_ingestion import fetch_historical_data, recent_history
 from src.modeling import predict_next_72_hours
 
 MODEL_PATH = os.path.join(project_root, 'models', 'model.pkl')
@@ -118,6 +119,11 @@ def load_model_resources(m_hash):
     except Exception:
         return None, None, "Unknown"
 
+@st.cache_data(ttl=600)
+def load_recent_karachi_data():
+    return recent_history(fetch_historical_data(days=5))
+
+
 @st.cache_data(ttl=300)
 def load_data_from_mongo():
     db = AQIDatabase()
@@ -190,7 +196,18 @@ if past_data.empty:
     st.stop()
 current_rec = past_data.iloc[-1]
 if now_karachi - current_rec["date"] > pd.Timedelta(hours=2):
-    st.warning("Data is stale. The forecast starts at the last available reading.")
+    try:
+        backup = load_recent_karachi_data()
+        backup["date"] = backup["date"].dt.tz_convert("Asia/Karachi")
+        if len(backup) < 25 or now_karachi - backup.iloc[-1]["date"] > pd.Timedelta(hours=2):
+            raise ValueError("Insufficient recent data")
+    except Exception:
+        st.error(f"MongoDB is stale ({current_rec['date']:%d %b %Y %H:%M PKT}). "
+                 "Open-Meteo is unavailable. Forecast paused until data refreshes.")
+        st.stop()
+    st.info(f"Using Open-Meteo directly. MongoDB last updated {current_rec['date']:%d %b %Y %H:%M PKT}.")
+    past_data = backup
+    current_rec = past_data.iloc[-1]
 current_aqi = int(current_rec.get('us_aqi', 0))
 cat_label, cat_color, cat_advice = get_aqi_details(current_aqi)
 
