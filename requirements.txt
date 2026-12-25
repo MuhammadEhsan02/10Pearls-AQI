@@ -1,5 +1,5 @@
 -r requirements-ingestion.txt
-scikit-learn==1.10.0
+scikit-learn==1.7.2
 xgboost==2.1.4
 streamlit>=1.50,<2
 streamlit-autorefresh
