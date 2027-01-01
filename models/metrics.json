@@ -1,9 +1,9 @@
 {
   "model": "XGBoost",
   "rmse": {
-    "Linear Regression": 3.6388440227558982,
-    "Random Forest": 3.5320174993095366,
-    "XGBoost": 3.2696310758461653
+    "Linear Regression": 3.635942524521962,
+    "Random Forest": 3.5173710180667097,
+    "XGBoost": 3.245523224048891
   },
-  "trained_at": "2026-12-31T07:28:55.956772+00:00"
+  "trained_at": "2027-01-01T07:43:17.824920+00:00"
 }
